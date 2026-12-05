@@ -6,7 +6,10 @@ export type PendingPublish = {
   cwd: string
   inputTitle?: string
   description?: string
+  /** The call named an existing artifact: an `url` input (Artifact) or a `slug` input (MCP). */
   hasUrl: boolean
+  /** Published through the claude-artifacts MCP server: its result is text, not an object. */
+  mcp?: boolean
 }
 
 export type PendingVisual = {
@@ -72,8 +75,24 @@ export function newFileState(): FileState {
   return { size: 0, mtimeMs: 0, offset: 0, pending: {}, pendingVisuals: [], scratch: {}, events: [], sessions: {} }
 }
 
+/** Publishing tools of the claude-artifacts MCP server, by full tool name. */
+const MCP_CREATE_FROM_TYPE = 'mcp__claude-artifacts__create_from_type'
+const MCP_PUBLISH_NAMES = [
+  'mcp__claude-artifacts__publish_files',
+  'mcp__claude-artifacts__publish_version',
+  'mcp__claude-artifacts__edit_version',
+  MCP_CREATE_FROM_TYPE
+]
+
 /** Cheap substring prefilter (on raw line bytes) deciding whether a line is worth JSON.parse. */
-export const PREFILTER_NEEDLES = ['"name":"Artifact"', '::orca-visual', 'additionalWorkingDirectories', '"ai-title"', '"custom-title"']
+export const PREFILTER_NEEDLES = [
+  '"name":"Artifact"',
+  ...MCP_PUBLISH_NAMES.map((n) => `"name":"${n}"`),
+  '::orca-visual',
+  'additionalWorkingDirectories',
+  '"ai-title"',
+  '"custom-title"'
+]
 
 export function lineIsInteresting(buf: Buffer, state: FileState): boolean {
   for (const n of PREFILTER_NEEDLES) if (buf.includes(n)) return true
@@ -99,6 +118,51 @@ function toMs(v: unknown): number | undefined {
   if (typeof v !== 'string') return undefined
   const t = Date.parse(v)
   return Number.isFinite(t) ? t : undefined
+}
+
+/** The JSON object a text starts with; anything may follow its closing brace. Null when there is none. */
+function leadingObject(text: string): Obj | null {
+  const s = text.trimStart()
+  if (!s.startsWith('{')) return null
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+    } else if (ch === '"') inStr = true
+    else if (ch === '{') depth++
+    else if (ch === '}' && --depth === 0) {
+      try {
+        const v: unknown = JSON.parse(s.slice(0, i + 1))
+        return isObj(v) ? v : null
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
+/** Text parts of a tool result: one string, or a list of `{ type: 'text', text }` blocks. */
+function resultTexts(v: unknown): string[] {
+  if (typeof v === 'string') return [v]
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const b of v) if (isObj(b) && b.type === 'text' && typeof b.text === 'string') out.push(b.text)
+  return out
+}
+
+/** What an MCP publish answered: the first text part that starts with a JSON object carrying a `url`. */
+function mcpResult(content: unknown, tur: unknown): Obj | null {
+  for (const t of [...resultTexts(content), ...resultTexts(tur)]) {
+    const o = leadingObject(t)
+    if (o && str(o.url)) return o
+  }
+  return null
 }
 
 function touchSession(state: FileState, line: Obj): SessionPart | null {
@@ -231,6 +295,19 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
             }
           }
         }
+      } else if (c.type === 'tool_use' && typeof c.name === 'string' && MCP_PUBLISH_NAMES.includes(c.name)) {
+        const input = isObj(c.input) ? c.input : {}
+        const id = str(c.id)
+        if (id) {
+          state.pending[id] = {
+            sessionId,
+            cwd,
+            inputTitle: str(input.title),
+            // create_from_type takes the slug of a type, so it never names an existing artifact.
+            hasUrl: c.name !== MCP_CREATE_FROM_TYPE && str(input.slug) !== undefined,
+            mcp: true
+          }
+        }
       } else if (c.type === 'text' && typeof c.text === 'string' && c.text.includes('::orca-visual')) {
         for (const d of parseDirectives(c.text)) {
           const pv: PendingVisual = { id: `${uuid}:${idx++}`, at, sessionId, cwd, file: d.file, title: d.title }
@@ -253,12 +330,14 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
       if (!pend) continue
       delete state.pending[id]
       if (c.is_error) continue
-      if (!isObj(tur)) continue
-      const url = str(tur.url)
+      const res = pend.mcp ? mcpResult(c.content, tur) : isObj(tur) ? tur : null
+      if (!res) continue
+      const url = str(res.url)
       const slug = url ? SLUG_RE.exec(url)?.[1] : undefined
       if (!url || !slug) continue
-      const typeObj = tur.type
-      const created = tur.created_from_type
+      const typeObj = res.type
+      const created = res.created_from_type
+      const resTitle = str(res.title)
       const artifactType =
         (isObj(typeObj) ? str(typeObj.url) : undefined) ?? (isObj(created) ? str(created.url) : str(created))
       state.events.push({
@@ -269,8 +348,8 @@ export function applyLine(state: FileState, line: unknown, pos: number): void {
         sessionId: pend.sessionId,
         cwd: pend.cwd || cwd,
         action: pend.hasUrl ? 'update' : 'create',
-        version: str(tur.version),
-        title: str(tur.title) ?? pend.inputTitle ?? pend.description ?? slug,
+        version: str(res.version),
+        title: (pend.mcp ? (pend.inputTitle ?? resTitle) : (resTitle ?? pend.inputTitle ?? pend.description)) ?? slug,
         description: pend.description,
         artifactType,
         url
