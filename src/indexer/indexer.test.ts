@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Indexer } from './index.ts'
+import { CACHE_VERSION } from './cache.ts'
 import { encodeProjectDir } from './encode.ts'
 import { parseDirectives } from './parse.ts'
 
@@ -427,7 +428,7 @@ test('static fixture transcript indexes as expected', async () => {
 
 const cacheFileState = (c: Ctx, file: string) => {
   const j = JSON.parse(fs.readFileSync(c.cache, 'utf8'))
-  return j.files[path.join(c.dir, file)] as { offset: number; size: number } | undefined
+  return j.files[path.join(c.dir, file)] as { offset: number; size: number; pending: Record<string, unknown> } | undefined
 }
 
 test('lines straddling the 1 MB chunk boundary keep correct offsets across two incremental scans', async () => {
@@ -738,6 +739,238 @@ test('cache: malformed events are dropped on load (and counted) instead of throw
     await ix2.load()
     assert.deepEqual(ix2.query([ROOT]).items.map((i) => i.key), ['claude:Valid'])
     assert.ok(c.logs.some((l) => l.includes('dropped 2 invalid cache entries')))
+  } finally {
+    cleanup(c)
+  }
+})
+
+// ---- claude-artifacts MCP publishes ----
+
+const MCP = 'mcp__claude-artifacts__'
+const mcpUse = (id: string, name: string, input: Record<string, unknown>, o = {}) =>
+  base('assistant', { message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } }, o)
+// An MCP result is text: a list of text blocks (or one string), repeated in toolUseResult.
+const mcpResult = (id: string, texts: string[] | string, o: { isError?: boolean; at?: string } = {}) => {
+  const body = typeof texts === 'string' ? texts : texts.map((t) => ({ type: 'text', text: t }))
+  return base(
+    'user',
+    {
+      message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: body, ...(o.isError ? { is_error: true } : {}) }] },
+      toolUseResult: body
+    },
+    o
+  )
+}
+// The result's own `slug` is the artifact id, which is not the id in its link.
+const ART_ID = '11111111-2222-4333-8444-555555555555'
+const mcpPub = (urlId: string, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({ slug: ART_ID, title: `R ${urlId}`, url: `https://claude.ai/artifact/${urlId}`, version: `v-${urlId}`, seq: 1, ...extra })
+const PROSE = 'Tell the user the page is private until they share it.'
+
+test('mcp publish_files without a slug creates an item, paired across two reads', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      mcpUse('m1', MCP + 'publish_files', { files: [{ as: 'index.html', path: '/tmp/demo/index.html' }], title: 'Input title', icon: 'chart' }, { at: '2026-01-02T10:00:00.000Z' })
+    ])
+    await c.ix.scan([ROOT])
+    assert.equal(c.ix.query([ROOT]).items.length, 0)
+    append(c, 's.jsonl', [mcpResult('m1', [mcpPub('McpNew_1'), PROSE], { at: '2026-01-02T10:00:05.000Z' })])
+    await c.ix.scan([ROOT])
+    const { items, sessions } = c.ix.query([ROOT])
+    assert.equal(items.length, 1)
+    const it = items[0]!
+    assert.equal(it.key, 'claude:McpNew_1')
+    assert.equal(it.kind, 'claude')
+    assert.equal(it.url, 'https://claude.ai/artifact/McpNew_1')
+    assert.equal(it.title, 'Input title')
+    assert.equal(it.description, undefined)
+    assert.deepEqual(it.versions, [{ at: Date.parse('2026-01-02T10:00:05.000Z'), sessionId: SID, action: 'create', version: 'v-McpNew_1' }])
+    assert.equal(sessions[SID]!.cwd, ROOT)
+    assert.deepEqual(cacheFileState(c, 's.jsonl')!.pending, {})
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('mcp publish_version and edit_version with a slug update the item; create_from_type always creates', async () => {
+  const c = mk()
+  try {
+    const TYPE_ID = '99999999-8888-4777-8666-555555555555'
+    write(c, 's.jsonl', [
+      mcpUse('m1', MCP + 'publish_version', { title: 'First title', content: '<!DOCTYPE html>' }, { at: '2026-01-02T10:00:00.000Z' }),
+      mcpResult('m1', [mcpPub('Page1', { version: 'v1' })], { at: '2026-01-02T10:00:01.000Z' }),
+      mcpUse('m2', MCP + 'publish_version', { slug: ART_ID, base_version: 'v1', content: '<!DOCTYPE html>' }, { at: '2026-01-02T11:00:00.000Z' }),
+      mcpResult('m2', [mcpPub('Page1', { version: 'v2' })], { at: '2026-01-02T11:00:01.000Z' }),
+      mcpUse('m3', MCP + 'edit_version', { slug: ART_ID, base_version: 'v2', edits: [{ old_text: 'a', new_text: 'b' }], title: 'Renamed' }, { at: '2026-01-02T12:00:00.000Z' }),
+      mcpResult('m3', [mcpPub('Page1', { version: 'v3' }), PROSE], { at: '2026-01-02T12:00:01.000Z' }),
+      // here `slug` names the type, not an artifact
+      mcpUse('m4', MCP + 'create_from_type', { slug: TYPE_ID, title: 'From a type' }, { at: '2026-01-02T13:00:00.000Z' }),
+      mcpResult('m4', [mcpPub('Typed1', { type: { slug: TYPE_ID, target: null } }), PROSE], { at: '2026-01-02T13:00:01.000Z' })
+    ])
+    await c.ix.scan([ROOT])
+    const by = Object.fromEntries(c.ix.query([ROOT]).items.map((i) => [i.key, i]))
+    assert.deepEqual(Object.keys(by).sort(), ['claude:Page1', 'claude:Typed1'])
+    const page = by['claude:Page1']!
+    assert.equal(page.publishCount, 3)
+    assert.deepEqual(page.versions.map((v) => v.action), ['create', 'update', 'update'])
+    assert.deepEqual(page.versions.map((v) => v.version), ['v1', 'v2', 'v3'])
+    assert.equal(page.title, 'Renamed')
+    assert.deepEqual(by['claude:Typed1']!.versions.map((v) => v.action), ['create'])
+    assert.equal(by['claude:Typed1']!.title, 'From a type')
+    assert.equal(by['claude:Typed1']!.artifactType, undefined)
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('mcp title falls back to the result title, then to the link id', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [
+      mcpUse('m1', MCP + 'publish_version', { slug: ART_ID, content: 'x' }),
+      mcpResult('m1', [mcpPub('Titled')]),
+      mcpUse('m2', MCP + 'publish_files', { files: [] }),
+      mcpResult('m2', [JSON.stringify({ url: 'https://claude.ai/code/artifact/Untitled?x=1' })])
+    ])
+    await c.ix.scan([ROOT])
+    const by = Object.fromEntries(c.ix.query([ROOT]).items.map((i) => [i.key, i]))
+    assert.equal(by['claude:Titled']!.title, 'R Titled')
+    assert.equal(by['claude:Untitled']!.title, 'Untitled')
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('a failed mcp publish creates no item', async () => {
+  const c = mk()
+  try {
+    const use = (id: string) => mcpUse(id, MCP + 'publish_files', { files: [], title: 'Nope' })
+    write(c, 's.jsonl', [
+      use('f1'),
+      mcpResult('f1', [mcpPub('ErrSlug')], { isError: true }),
+      use('f2'),
+      mcpResult('f2', 'Error: base_version is no longer live', { isError: true }),
+      use('f3'),
+      mcpResult('f3', ['The publish was refused.']),
+      use('f4'),
+      mcpResult('f4', [JSON.stringify({ slug: ART_ID, title: 'No link', version: 'v1' }), PROSE]),
+      use('f5'),
+      mcpResult('f5', [mcpPub('x', { url: 'https://evil.example/claude.ai/artifact/Evil' })]),
+      use('f6'),
+      mcpResult('f6', [mcpPub('x', { url: 42 })]),
+      // a link in prose, a JSON object that is not at the start, and JSON cut short
+      use('f7'),
+      mcpResult('f7', ['Published at https://claude.ai/artifact/InProse']),
+      use('f8'),
+      mcpResult('f8', ['Result: ' + mcpPub('NotLeading')]),
+      use('f9'),
+      mcpResult('f9', [mcpPub('CutShort').slice(0, -1)]),
+      use('f10'),
+      mcpResult('f10', ['{"url": https://claude.ai/artifact/BadJson}']),
+      use('f11'),
+      mcpResult('f11', []),
+      use('ok1'),
+      mcpResult('ok1', [mcpPub('GoodMcp')])
+    ])
+    await c.ix.scan([ROOT])
+    assert.deepEqual(c.ix.query([ROOT]).items.map((i) => i.key), ['claude:GoodMcp'])
+    assert.deepEqual(cacheFileState(c, 's.jsonl')!.pending, {})
+    assert.equal(c.logs.filter((l) => l.includes('failed to apply')).length, 0)
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('mcp result with prose after the JSON, in the same text or in a later block', async () => {
+  const c = mk()
+  try {
+    const tricky = 'Braces } { and a "quote" \\ in a title'
+    write(c, 's.jsonl', [
+      // one text: JSON, then prose that itself holds braces and a link
+      mcpUse('p1', MCP + 'publish_files', { files: [] }),
+      mcpResult('p1', [mcpPub('SameText', { title: tricky }) + '\n' + PROSE + ' {"url":"https://claude.ai/artifact/FromProse"} }']),
+      // the result content as one plain string
+      mcpUse('p2', MCP + 'publish_files', { files: [] }),
+      mcpResult('p2', '  ' + mcpPub('PlainString', { wake: { state: 'idle', note: 'nested }' } }) + ' ' + PROSE),
+      // prose first, the JSON in a later block
+      mcpUse('p3', MCP + 'publish_files', { files: [] }),
+      mcpResult('p3', [PROSE, mcpPub('LaterBlock'), PROSE])
+    ])
+    await c.ix.scan([ROOT])
+    const by = Object.fromEntries(c.ix.query([ROOT]).items.map((i) => [i.key, i]))
+    assert.deepEqual(Object.keys(by).sort(), ['claude:LaterBlock', 'claude:PlainString', 'claude:SameText'])
+    assert.equal(by['claude:SameText']!.title, tricky)
+    assert.equal(by['claude:SameText']!.versions[0]!.version, 'v-SameText')
+    assert.equal(by['claude:PlainString']!.title, 'R PlainString')
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('replayed mcp tool_use ids, in one file and across files, are deduped', async () => {
+  const c = mk()
+  try {
+    const lines = [mcpUse('dup1', MCP + 'publish_files', { files: [], title: 'Once' }), mcpResult('dup1', [mcpPub('McpDup'), PROSE])]
+    write(c, 'a.jsonl', [...lines, ...lines])
+    write(c, 'b.jsonl', lines)
+    await c.ix.scan([ROOT])
+    const items = c.ix.query([ROOT]).items
+    assert.equal(items.length, 1)
+    assert.equal(items[0]!.publishCount, 1)
+    assert.equal(items[0]!.versions.length, 1)
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('other mcp tools are ignored: other servers, non-publishing tools, sidechains and request blobs', async () => {
+  const c = mk()
+  try {
+    const names = [
+      'mcp__other-server__publish_files',
+      'mcp__claude-artifacts-x__publish_files',
+      'mcp__claude_artifacts__publish_files',
+      'mcp__claude-artifacts__publish_files_v2',
+      'mcp__claude-artifacts__read_artifact',
+      'mcp__claude-artifacts__get_artifact',
+      'mcp__claude-artifacts__list_artifacts',
+      'claude-artifacts__publish_files',
+      'publish_files'
+    ]
+    const lines: unknown[] = []
+    names.forEach((name, i) => lines.push(mcpUse(`u${i}`, name, { slug: ART_ID, title: 'x' }), mcpResult(`u${i}`, [mcpPub(`Ignored${i}`), PROSE])))
+    lines.push(mcpUse('s1', MCP + 'publish_files', { files: [] }, { sidechain: true }), mcpResult('s1', [mcpPub('SideSlug')]))
+    lines.push({ type: 'api-request-blob', sessionId: SID, blob: `"name":"${MCP}publish_files" toolUseResult https://claude.ai/artifact/BlobSlug` })
+    lines.push(mcpUse('ok1', MCP + 'publish_files', { files: [] }), mcpResult('ok1', [mcpPub('OnlyThis')]))
+    write(c, 's.jsonl', lines)
+    await c.ix.scan([ROOT])
+    assert.deepEqual(c.ix.query([ROOT]).items.map((i) => i.key), ['claude:OnlyThis'])
+    assert.deepEqual(cacheFileState(c, 's.jsonl')!.pending, {})
+  } finally {
+    cleanup(c)
+  }
+})
+
+test('a cache written by the previous version is dropped, so transcripts it covered are read again', async () => {
+  const c = mk()
+  try {
+    write(c, 's.jsonl', [mcpUse('m1', MCP + 'publish_files', { files: [], title: 'Old publish' }), mcpResult('m1', [mcpPub('Reindexed'), PROSE])])
+    await c.ix.scan([ROOT])
+    // What the previous parser left behind: the file read to its end, nothing found in it.
+    const j = JSON.parse(fs.readFileSync(c.cache, 'utf8'))
+    assert.equal(j.version, CACHE_VERSION)
+    j.version = CACHE_VERSION - 1
+    j.files[path.join(c.dir, 's.jsonl')].events = []
+    fs.writeFileSync(c.cache, JSON.stringify(j))
+    const ix2 = new Indexer({ cacheFile: c.cache, projectsDirs: [c.projects], log: (m) => c.logs.push(m) })
+    await ix2.load()
+    assert.ok(c.logs.some((l) => l.includes('unsupported version')))
+    assert.equal(ix2.query([ROOT]).items.length, 0)
+    const r = await ix2.scan([ROOT])
+    assert.equal(r.filesRead, 1)
+    assert.deepEqual(ix2.query([ROOT]).items.map((i) => i.key), ['claude:Reindexed'])
+    assert.equal(JSON.parse(fs.readFileSync(c.cache, 'utf8')).version, CACHE_VERSION)
   } finally {
     cleanup(c)
   }

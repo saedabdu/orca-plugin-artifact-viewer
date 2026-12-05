@@ -3,7 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { FileState } from './parse.ts'
 
-export const CACHE_VERSION = 1
+// Bump when the parser learns to read something new: a cache from another version is dropped, so every
+// transcript is read again from its start.
+export const CACHE_VERSION = 2
 
 export type CacheData = {
   version: number
